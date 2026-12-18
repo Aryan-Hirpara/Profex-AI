@@ -1,0 +1,28 @@
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Python cache & bytecode
+__pycache__/
+*.py[cod]
+*$py.class
+
+# OS files
+.DS_Store
+
+# Runtime databases & logs
+*.db
+*.sqlite
+*.sqlite3
+*.log
+
+# Local scratch/test assets
+test_audio.mp3
+test_audio.py
+test_btn.js
+test_dompurify.py
+test_iframe.py
+test_parent.py
+test_st.py
+*.pptx

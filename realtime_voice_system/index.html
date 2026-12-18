@@ -1,0 +1,547 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Profex AI - Voice Engine</title>
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;600&display=swap');
+
+        * {
+            box-sizing: border-box;
+            margin: 0;
+            padding: 0;
+        }
+
+        body {
+            font-family: 'Inter', sans-serif;
+            background: #0d0f1a;
+            color: #f0f2ff;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            height: 100vh;
+            overflow: hidden;
+        }
+
+        .card {
+            text-align: center;
+            padding: 1.4rem 1.8rem 1.6rem;
+            background: #1a1f38;
+            border: 1.5px solid #2a3060;
+            border-radius: 18px;
+            box-shadow: 0 10px 40px rgba(0, 0, 0, 0.55);
+            width: 92%;
+            max-width: 480px;
+            transition: border-color 0.35s, box-shadow 0.35s;
+        }
+
+        .card.doubt {
+            border-color: #f59e0b;
+            box-shadow: 0 0 28px rgba(245, 158, 11, 0.32);
+        }
+
+        .card.stopped {
+            border-color: #dc2626;
+            box-shadow: 0 0 20px rgba(220, 38, 38, 0.2);
+        }
+
+        .badge {
+            display: inline-block;
+            padding: 3px 13px;
+            border-radius: 999px;
+            font-size: 0.72rem;
+            font-weight: 700;
+            letter-spacing: 0.06em;
+            text-transform: uppercase;
+            background: rgba(108, 99, 255, 0.18);
+            color: #a49dff;
+            border: 1px solid #4a44b0;
+            margin-bottom: 12px;
+            transition: all 0.3s;
+        }
+
+        .card.doubt .badge {
+            background: rgba(245, 158, 11, 0.15);
+            color: #f59e0b;
+            border-color: #92400e;
+        }
+
+        .card.stopped .badge {
+            background: rgba(220, 38, 38, 0.1);
+            color: #f87171;
+            border-color: #7f1d1d;
+        }
+
+        .viz {
+            display: flex;
+            align-items: flex-end;
+            justify-content: center;
+            gap: 5px;
+            height: 46px;
+            margin: 10px 0 8px;
+        }
+
+        .bar {
+            width: 5px;
+            height: 8px;
+            border-radius: 3px;
+            background: #6c63ff;
+            transition: background 0.3s;
+        }
+
+        .card.doubt .bar {
+            background: #f59e0b;
+        }
+
+        .card.stopped .bar {
+            background: #dc2626;
+        }
+
+        /* Speaking animation */
+        .speaking .bar {
+            animation: bounce 0.7s ease-in-out infinite;
+        }
+
+        .speaking .bar:nth-child(1) {
+            animation-delay: 0.00s;
+        }
+
+        .speaking .bar:nth-child(2) {
+            animation-delay: 0.12s;
+        }
+
+        .speaking .bar:nth-child(3) {
+            animation-delay: 0.24s;
+        }
+
+        .speaking .bar:nth-child(4) {
+            animation-delay: 0.36s;
+        }
+
+        .speaking .bar:nth-child(5) {
+            animation-delay: 0.48s;
+        }
+
+        @keyframes bounce {
+
+            0%,
+            100% {
+                height: 8px
+            }
+
+            50% {
+                height: 40px
+            }
+        }
+
+        #status {
+            font-size: 0.88rem;
+            color: #8b91b8;
+            margin-top: 4px;
+            min-height: 1.2em;
+            transition: color 0.3s;
+        }
+
+        .card.doubt #status {
+            color: #f59e0b;
+        }
+
+        .card.stopped #status {
+            color: #f87171;
+        }
+
+        #paraInfo {
+            margin-top: 8px;
+            font-size: 0.72rem;
+            color: #4a5070;
+            letter-spacing: 0.04em;
+        }
+    </style>
+</head>
+
+<body>
+    <div class="card" id="card">
+        <div class="badge" id="badge">AUDIO ENGINE</div>
+        <div class="viz" id="viz">
+            <div class="bar"></div>
+            <div class="bar"></div>
+            <div class="bar"></div>
+            <div class="bar"></div>
+            <div class="bar"></div>
+        </div>
+        <div id="status">Ready...</div>
+        <div id="paraInfo"></div>
+    </div>
+
+    <script>
+        // ═══════════════════════════════════════════════════════════
+        //  PROFEX AI — AUDIO ENGINE
+        //
+        //  Command bus: polls GET /command/poll every 300 ms.
+        //  Commands (written by Streamlit via POST /command):
+        //    START_LECTURE      { paragraphs: string[], startIndex: number }
+        //    STOP_AUDIO         {}
+        //    ASK_DOUBT          {}          ← hard-stop + preamble
+        //    SPEAK_DOUBT_ANSWER { answer: string }
+        //
+        //  Audio is NEVER overlapping:
+        //    hardStop() severs the HTTP stream + tells server /stop.
+        //    Every new playback calls hardStop() first.
+        // ═══════════════════════════════════════════════════════════
+
+        // ── DOM ──────────────────────────────────────────────────
+        const card = document.getElementById("card");
+        const badge = document.getElementById("badge");
+        const viz = document.getElementById("viz");
+        const statusEl = document.getElementById("status");
+        const paraInfoEl = document.getElementById("paraInfo");
+
+        // ── Engine state ─────────────────────────────────────────
+        const S = {
+            audio: null,       // single active Audio element — ONLY ONE EVER
+            paragraphs: [],         // full paragraph list stored in engine
+            paraIndex: 0,          // current paragraph (saved across doubt)
+            lectureRunning: false,      // controls the async paragraph loop
+            mode: "idle",     // "idle" | "lecture" | "doubt"
+        };
+
+        // ── Visual helpers ────────────────────────────────────────
+        const setMode = (m) => {
+            card.classList.remove("doubt", "stopped");
+            if (m === "doubt") card.classList.add("doubt");
+            if (m === "stopped") card.classList.add("stopped");
+            const labels = { idle: "AUDIO ENGINE", lecture: "▶ LECTURE", doubt: "💬 DOUBT MODE", stopped: "⏹ STOPPED" };
+            badge.textContent = labels[m] || "AUDIO ENGINE";
+            S.mode = m;
+        };
+        const speak = (on) => on ? viz.classList.add("speaking") : viz.classList.remove("speaking");
+        const setTxt = (t) => { statusEl.textContent = t; };
+        const setInfo = (t) => { paraInfoEl.textContent = t; };
+
+        // ── STOP CURRENT AUDIO ELEMENT ONLY ─────────────────────
+        // Severs the browser-side HTTP stream and releases the buffer.
+        // Does NOT touch S.lectureRunning — safe to call between paragraphs.
+        function _stopCurrentAudio() {
+            if (S.audio) {
+                S.audio.onended = null;
+                S.audio.onerror = null;
+                S.audio.onplaying = null;
+                S.audio.pause();
+                S.audio.src = "";    // severs streaming HTTP connection
+                S.audio.load();      // releases browser buffer
+                S.audio = null;
+            }
+            speak(false);
+        }
+
+        // ── HARD STOP ────────────────────────────────────────────
+        // Full external interruption (doubt / stop button).
+        // Stops the audio element AND kills the lecture loop AND the server stream.
+        function hardStop() {
+            _stopCurrentAudio();
+            S.lectureRunning = false;   // breaks the paragraph loop
+            fetch("http://localhost:8000/stop", { method: "POST" }).catch(() => { });
+        }
+
+        // ── PLAY ONE AUDIO ────────────────────────────────────────
+        // Returns Promise<void> — resolves on end, rejects on error/interrupt.
+        // Uses _stopCurrentAudio() NOT hardStop() — so S.lectureRunning is
+        // preserved and the paragraph loop continues after each paragraph.
+        function playAudio(url) {
+            return new Promise((resolve, reject) => {
+                _stopCurrentAudio();   // stop previous element only, keep lectureRunning intact
+
+                const audio = new Audio();
+                S.audio = audio;
+                audio.src = url;
+
+                audio.onplaying = () => speak(true);
+                audio.onended = () => { speak(false); S.audio = null; resolve(); };
+                audio.onerror = () => { speak(false); S.audio = null; reject(new Error("audio error")); };
+
+                audio.play().catch(() => {
+                    setTxt("Click anywhere to start audio");
+                    document.body.addEventListener("click", () => audio.play(), { once: true });
+                });
+            });
+        }
+
+        // ── LECTURE (paragraph queue) ─────────────────────────────
+        async function startLecture(paragraphs, startIndex) {
+            hardStop();
+            S.paragraphs = paragraphs;
+            S.paraIndex = startIndex;
+            S.lectureRunning = true;
+            setMode("lecture");
+
+            for (let i = startIndex; i < paragraphs.length; i++) {
+                if (!S.lectureRunning) break;
+                const para = paragraphs[i].trim();
+                if (!para) continue;
+
+                S.paraIndex = i;
+                setTxt(`Speaking paragraph ${i + 1} of ${paragraphs.length}...`);
+                setInfo(`Para ${i + 1} / ${paragraphs.length}`);
+
+                try {
+                    const url = `http://localhost:8000/speak?prompt=${encodeURIComponent(para)}`;
+                    await playAudio(url);
+                } catch (e) {
+                    break;  // interrupted by hardStop
+                }
+            }
+
+            if (S.lectureRunning) {
+                // Natural end
+                setMode("idle");
+                setTxt("Lecture complete ✓");
+                setInfo("");
+                S.lectureRunning = false;
+            }
+        }
+
+        // ── STOP AUDIO ────────────────────────────────────────────
+        function stopAudio() {
+            hardStop();
+            setMode("stopped");
+            setTxt("Audio stopped.");
+            setInfo("");
+        }
+
+        // ── RECORD AUDIO ──────────────────────────────────────────
+        function recordAudio(ms) {
+            return new Promise(async (resolve, reject) => {
+                try {
+                    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+                    const mediaRecorder = new MediaRecorder(stream);
+                    const chunks = [];
+                    mediaRecorder.ondataavailable = e => chunks.push(e.data);
+                    mediaRecorder.onstop = () => {
+                        stream.getTracks().forEach(t => t.stop());
+                        const blob = new Blob(chunks, { type: 'audio/webm' });
+                        resolve(blob);
+                    };
+                    mediaRecorder.start();
+                    setTimeout(() => {
+                        if (mediaRecorder.state === "recording") {
+                            mediaRecorder.stop();
+                        }
+                    }, ms);
+                } catch (e) {
+                    reject(e);
+                }
+            });
+        }
+
+        // ── ASK VOICE DOUBT ───────────────────────────────────────
+        async function askVoiceDoubt() {
+            const savedPara = S.paraIndex;
+            _stopCurrentAudio();          // stop browser audio only
+            S.lectureRunning = false;     // break the paragraph loop
+            S.paraIndex = savedPara;      // preserve the interrupted paragraph index
+            setMode("doubt");
+            setTxt(`Stopped at paragraph ${savedPara + 1}.`);
+            setInfo(`Will resume from paragraph ${savedPara + 1}`);
+
+            // Speak preamble
+            try {
+                const url = `http://localhost:8000/speak_doubt?prompt=${encodeURIComponent("What is your doubt?")}`;
+                await playAudio(url);
+            } catch (e) { return; }
+
+            setTxt("Listening... (Speak now)");
+            setInfo("Recording voice...");
+            viz.classList.add("speaking"); // Fake speaking visual to indicate recording
+
+            let audioBlob;
+            try {
+                audioBlob = await recordAudio(5000); // 5 seconds fixed recording
+            } catch (e) {
+                setTxt("Microphone access denied.");
+                viz.classList.remove("speaking");
+                setTimeout(() => startLecture(S.paragraphs, S.paraIndex), 2000);
+                return;
+            }
+
+            viz.classList.remove("speaking");
+            setTxt("Thinking...");
+            setInfo("Sending to AI...");
+
+            const formData = new FormData();
+            formData.append("audio", audioBlob, "doubt.webm");
+            const currentContext = (S.paragraphs && S.paragraphs[S.paraIndex]) ? S.paragraphs[S.paraIndex] : "";
+            formData.append("context_paragraph", currentContext);
+
+            try {
+                const resp = await fetch("http://localhost:8000/process_voice_doubt", { method: "POST", body: formData });
+                const data = await resp.json();
+                setTxt(`Q: ${data.transcript}`);
+                await speakDoubtAnswer(data.answer, S.paragraphs, S.paraIndex);
+            } catch (e) {
+                setTxt("Error processing doubt.");
+                setTimeout(() => startLecture(S.paragraphs, S.paraIndex), 2000);
+            }
+        }
+
+        // ── SPEAK DOUBT ANSWER then auto-resume ──────────────────
+        // Same reasoning as askDoubt: use _stopCurrentAudio() not hardStop()
+        // to avoid the /stop vs /speak_doubt server race condition.
+        async function speakDoubtAnswer(answerText, paragraphs, paraIndex) {
+            // Accept optional paragraphs + paraIndex from the command payload
+            // so a freshly-created iframe (after Streamlit rerun) still knows
+            // which paragraph to resume from.
+            if (paragraphs && paragraphs.length > 0) {
+                S.paragraphs = paragraphs;
+            }
+            const resumeFrom = (paraIndex !== undefined && paraIndex !== null)
+                ? paraIndex
+                : S.paraIndex;
+            S.paraIndex = resumeFrom;
+
+            _stopCurrentAudio();      // stop browser audio only — no server /stop call
+            S.lectureRunning = false; // freeze any running paragraph loop
+            setMode("doubt");
+            setTxt("Professor is answering your doubt...");
+            setInfo(`Will resume from paragraph ${resumeFrom + 1}`);
+
+            try {
+                // /speak_doubt calls _next_token() on the server, cleanly cancelling
+                // any leftover stream — no manual /stop needed.
+                const url = `http://localhost:8000/speak_doubt?prompt=${encodeURIComponent(answerText)}`;
+                await playAudio(url);
+            } catch (e) {
+                // Interrupted — don't resume
+                return;
+            }
+
+            // Answer done — resume lecture from SAME paragraph (from its beginning)
+            setTxt(`Answer done. Resuming from paragraph ${resumeFrom + 1}...`);
+            await new Promise(r => setTimeout(r, 800));
+
+            if (S.paragraphs.length > 0) {
+                startLecture(S.paragraphs, resumeFrom);
+            }
+        }
+
+        // ── COMMAND HANDLER ────────────────────────────────────────────
+        function handleCommand(cmd) {
+            if (!cmd || !cmd.type) return;
+            console.log("[ProfexAudio] CMD:", cmd.type, cmd);
+
+            switch (cmd.type) {
+                case "START_LECTURE":
+                    startLecture(cmd.paragraphs || [], cmd.startIndex || 0);
+                    break;
+                case "STOP_AUDIO":
+                    stopAudio();
+                    break;
+                case "ASK_DOUBT":
+                case "ASK_VOICE_DOUBT":
+                    askVoiceDoubt();
+                    break;
+                case "SPEAK_DOUBT_ANSWER":
+                    speakDoubtAnswer(cmd.answer || "", cmd.paragraphs || [], cmd.paraIndex ?? null);
+                    break;
+
+                // ── Voice assistant commands (from voice_assistant.html via postMessage) ──
+                case "VOICE_CMD":
+                    handleVoiceCmd(cmd);
+                    break;
+
+                // ── Speak a text response (general Q&A, navigation confirmations) ──
+                case "VOICE_RESPONSE":
+                    if (cmd.text) {
+                        // Stop current audio first, then speak the response
+                        _stopCurrentAudio();
+                        S.lectureRunning = false;
+                        const url = `http://localhost:8000/speak_doubt?prompt=${encodeURIComponent(cmd.text)}`;
+                        playAudio(url).catch(() => { });
+                        setTxt("Voice assistant speaking...");
+                    }
+                    break;
+
+                default:
+                    console.warn("[ProfexAudio] Unknown command:", cmd.type);
+            }
+        }
+
+        // ── Voice command sub-router ────────────────────────────────
+        function handleVoiceCmd(cmd) {
+            const sub = cmd.sub;
+            switch (sub) {
+                case "go_paragraph": {
+                    const idx = Math.max(0, (cmd.index || 1) - 1);
+                    if (S.paragraphs.length > 0) {
+                        const safeIdx = Math.min(idx, S.paragraphs.length - 1);
+                        setTxt(`Jumping to paragraph ${safeIdx + 1}...`);
+                        startLecture(S.paragraphs, safeIdx);
+                    } else {
+                        setTxt("No lecture loaded yet.");
+                    }
+                    break;
+                }
+                case "repeat":
+                    if (S.paragraphs.length > 0) {
+                        setTxt(`Repeating paragraph ${S.paraIndex + 1}...`);
+                        startLecture(S.paragraphs, S.paraIndex);
+                    }
+                    break;
+                case "start":
+                    if (S.paragraphs.length > 0) {
+                        setTxt("Starting from the beginning...");
+                        startLecture(S.paragraphs, 0);
+                    }
+                    break;
+                case "stop":
+                    stopAudio();
+                    break;
+                case "resume":
+                    if (S.paragraphs.length > 0) {
+                        setTxt(`Resuming from paragraph ${S.paraIndex + 1}...`);
+                        startLecture(S.paragraphs, S.paraIndex);
+                    }
+                    break;
+                default:
+                    console.warn("[ProfexAudio] Unknown VOICE_CMD sub:", sub);
+            }
+        }
+
+        // ═══════════════════════════════════════════════════════════
+        //  COMMAND BUS — polls server every 300 ms
+        //  This is the ONLY reliable way to receive commands from
+        //  Streamlit, because components.html(height=0) scripts race
+        //  against st.rerun() and often don't execute in time.
+        // ═══════════════════════════════════════════════════════════
+        let _polling = true;
+
+        async function pollLoop() {
+            while (_polling) {
+                try {
+                    const resp = await fetch("http://localhost:8000/command/poll");
+                    if (resp.ok) {
+                        const cmd = await resp.json();
+                        if (cmd && cmd.type) {
+                            handleCommand(cmd);
+                        }
+                    }
+                } catch (e) {
+                    // Server might be starting up — silently retry
+                }
+                await new Promise(r => setTimeout(r, 300));
+            }
+        }
+
+        // Start polling immediately
+        pollLoop();
+
+        // Also keep postMessage as a secondary channel (for future use)
+        window.addEventListener("message", (event) => {
+            const d = event.data;
+            if (d && d.type) handleCommand(d);
+        });
+    </script>
+</body>
+
+</html>

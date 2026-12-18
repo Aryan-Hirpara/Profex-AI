@@ -1,0 +1,227 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<style>
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;600&display=swap');
+*{box-sizing:border-box;margin:0;padding:0;}
+body{
+    font-family:'Inter',sans-serif;
+    background:transparent;
+    display:flex;align-items:center;justify-content:center;
+    height:100vh;overflow:hidden;
+}
+.wrap{display:flex;flex-direction:column;align-items:center;gap:8px;}
+
+/* Siri-like button */
+.orb{
+    width:68px;height:68px;border-radius:50%;border:none;
+    background:linear-gradient(135deg,#6c63ff,#5046e0);
+    color:white;font-size:28px;cursor:pointer;
+    display:flex;align-items:center;justify-content:center;
+    transition:all 0.3s;
+    box-shadow:0 4px 24px rgba(108,99,255,0.55);
+    position:relative;
+}
+.orb:hover{transform:scale(1.07);box-shadow:0 6px 32px rgba(108,99,255,0.75);}
+
+/* Listening — red pulse */
+.orb.listening{background:linear-gradient(135deg,#dc2626,#b91c1c);}
+.orb.listening::before{
+    content:'';position:absolute;
+    width:100%;height:100%;border-radius:50%;
+    background:rgba(220,38,38,0.4);
+    animation:sonar 1.2s ease-out infinite;
+}
+@keyframes sonar{0%{transform:scale(1);opacity:1;}100%{transform:scale(2.2);opacity:0;}}
+
+/* Processing — amber spin ring */
+.orb.processing{background:linear-gradient(135deg,#f59e0b,#d97706);}
+.orb.processing::after{
+    content:'';position:absolute;
+    width:110%;height:110%;border-radius:50%;
+    border:3px solid rgba(245,158,11,0.6);
+    border-top-color:transparent;
+    animation:spin 0.8s linear infinite;
+}
+@keyframes spin{to{transform:rotate(360deg);}}
+
+/* Speaking — green glow */
+.orb.speaking{background:linear-gradient(135deg,#10b981,#059669);}
+
+#lbl{
+    font-size:0.68rem;font-weight:700;letter-spacing:0.08em;
+    text-transform:uppercase;color:#8b91b8;
+}
+#transcript{
+    font-size:0.72rem;color:#a49dff;text-align:center;
+    max-width:180px;min-height:18px;font-style:italic;
+    transition:opacity 0.3s;
+}
+</style>
+</head>
+<body>
+<div class="wrap">
+    <button class="orb" id="orb" onclick="toggle()" title="Profex AI Voice Assistant">🎙️</button>
+    <div id="lbl">PROFEX AI</div>
+    <div id="transcript"></div>
+</div>
+
+<script>
+const orb  = document.getElementById("orb");
+const lbl  = document.getElementById("lbl");
+const trEl = document.getElementById("transcript");
+
+let recog     = null;
+let listening = false;
+
+// ── Speech Recognition setup ─────────────────────────────
+function initRecog() {
+    const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SR) { lbl.textContent = "Not supported"; return; }
+
+    recog = new SR();
+    recog.lang = "en-US";
+    recog.continuous = false;
+    recog.interimResults = true;
+
+    recog.onstart = () => {
+        listening = true;
+        orb.className = "orb listening";
+        orb.textContent = "🔴";
+        lbl.textContent = "LISTENING...";
+        trEl.textContent = "";
+    };
+
+    recog.onresult = (e) => {
+        let txt = "";
+        for (let i = e.resultIndex; i < e.results.length; i++)
+            txt += e.results[i][0].transcript;
+        trEl.textContent = `"${txt}"`;
+        if (e.results[e.results.length - 1].isFinal) processCmd(txt.trim());
+    };
+
+    recog.onerror = (e) => {
+        reset(); showMsg("Error: " + e.error);
+    };
+
+    recog.onend = () => {
+        listening = false;
+        if (orb.classList.contains("listening")) reset();
+    };
+}
+
+function toggle() {
+    if (!recog) initRecog();
+    if (!recog) return;
+    listening ? (recog.stop(), reset()) : recog.start();
+}
+
+function reset() {
+    listening = false;
+    orb.className = "orb";
+    orb.textContent = "🎙️";
+    lbl.textContent = "PROFEX AI";
+}
+
+function showMsg(msg, ms = 3000) {
+    lbl.textContent = msg;
+    setTimeout(() => { lbl.textContent = "PROFEX AI"; trEl.textContent = ""; }, ms);
+}
+
+// ── Send command to server for Ollama intent parsing ──────
+async function processCmd(transcript) {
+    if (!transcript) return;
+    orb.className = "orb processing";
+    orb.textContent = "⚙️";
+    lbl.textContent = "THINKING...";
+
+    try {
+        const resp = await fetch("http://localhost:8000/parse_command", {
+            method: "POST",
+            headers: {"Content-Type": "application/json"},
+            body: JSON.stringify({ transcript })
+        });
+        const action = await resp.json();
+        trEl.textContent = `→ ${action.action}`;
+        executeAction(action);
+    } catch (e) {
+        reset(); showMsg("Server error — retry", 3000);
+    }
+}
+
+// ── Send command to server's command bus (picked up by audio engine) ──
+async function broadcast(cmd) {
+    try {
+        await fetch("http://localhost:8000/command", {
+            method: "POST",
+            headers: {"Content-Type": "application/json"},
+            body: JSON.stringify(cmd)
+        });
+    } catch(e) {}
+}
+
+// ── Execute the parsed action ─────────────────────────────
+function executeAction(action) {
+    reset();
+
+    switch (action.action) {
+
+        // ── paragraph-level audio control (handled locally by audio engine) ──
+        case "go_paragraph":
+            broadcast({ type: "VOICE_CMD", sub: "go_paragraph", index: action.index || 1 });
+            showMsg(`¶ ${action.index}`, 2500);
+            break;
+
+        case "repeat":
+            broadcast({ type: "VOICE_CMD", sub: "repeat" });
+            showMsg("Repeating...", 2000);
+            break;
+
+        case "start":
+            broadcast({ type: "VOICE_CMD", sub: "start" });
+            showMsg("Starting...", 2000);
+            break;
+
+        case "stop":
+            broadcast({ type: "VOICE_CMD", sub: "stop" });
+            showMsg("Stopped", 2000);
+            break;
+
+        case "resume":
+            broadcast({ type: "VOICE_CMD", sub: "resume" });
+            showMsg("Resuming...", 2000);
+            break;
+
+        // ── speak any response (general Q&A) ──
+        case "speak":
+            orb.className = "orb speaking";
+            orb.textContent = "🔊";
+            lbl.textContent = "Answering...";
+            broadcast({ type: "VOICE_RESPONSE", text: action.text || "I'm here to help." });
+            setTimeout(reset, 5000);
+            break;
+
+        case "doubt":
+            broadcast({ type: "ASK_VOICE_DOUBT" });
+            break;
+
+        case "next_slide":
+        case "prev_slide":
+        case "start_lecture":
+            orb.className = "orb speaking";
+            orb.textContent = "🔊";
+            lbl.textContent = "Please use UI";
+            broadcast({ type: "VOICE_RESPONSE", text: "Please click the button on the screen for that." });
+            setTimeout(reset, 3000);
+            break;
+
+        default:
+            showMsg("Done", 2000);
+    }
+}
+
+initRecog();
+</script>
+</body>
+</html>
